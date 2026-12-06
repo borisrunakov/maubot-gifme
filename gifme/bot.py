@@ -2,6 +2,11 @@
 
 from typing import Awaitable, Type, Optional, Tuple
 import asyncio
+import base64
+import functools
+import hashlib
+import json
+import os
 import re
 import random
 import time
@@ -35,8 +40,30 @@ try:
 except ImportError:
     decrypt_attachment = None
 
+# Matrix attachment encryption (AES-CTR, same as Element) and AES-GCM for wrapping
+# file keys. Both come with maubot's encryption support (pycryptodome).
+try:
+    from mautrix.crypto.attachments import encrypt_attachment
+    from mautrix.types import EncryptedFile
+    try:
+        from Crypto.Cipher import AES as _AES
+    except ImportError:
+        from Cryptodome.Cipher import AES as _AES
+except ImportError:
+    encrypt_attachment = None
+    EncryptedFile = None
+    _AES = None
+
 # database table related things
 from .db import upgrade_table
+
+# instance id -> (kdf salt, master key). Lives only in this maubot process's memory, so
+# an unlock survives an instance restart (e.g. a config edit) but not a maubot restart
+# or a plugin upgrade (the module is re-imported).
+_KEY_CACHE: dict = {}
+
+# saved entries from these sources are never copied to the local folder
+_NO_LOCAL_SOURCES = frozenset({"giphy", "klipy", "duckduckgo"})
 
 # DuckDuckGo has no official API and blocks requests without a realistic browser
 # User-Agent, so we send one on every request (token, i.js, image download). The
@@ -71,7 +98,9 @@ class Config(BaseProxyConfig):
         helper.copy("allow_non_files")
         helper.copy("restrict_users")
         helper.copy("allowed_users")
-        helper.copy("decryption_for_save")
+        # renamed in 1.7.2: the old name suggested files get decrypted, which they don't
+        helper.copy("decryption_for_save", "save_from_encrypted_rooms")
+        helper.copy("save_from_encrypted_rooms")
         helper.copy("react_search_triggers")
         helper.copy("web_enabled")
         helper.copy("web_page_size")
@@ -79,6 +108,15 @@ class Config(BaseProxyConfig):
         helper.copy("web_session_ttl")
         helper.copy("web_restrict_to_allowed_users")
         helper.copy("base_url")
+        helper.copy("local_store_enabled")
+        helper.copy("local_store_path")
+        helper.copy("homeserver_media_lifetime_days")
+        helper.copy("media_refresh_margin_days")
+        helper.copy("media_maintenance_interval_minutes")
+        helper.copy("media_maintenance_batch")
+        helper.copy("encryption_passphrase_file")
+        helper.copy("unlock_users")
+        helper.copy("unlock_ask_on_start")
 
 
 class GifMe(Plugin):
@@ -89,6 +127,565 @@ class GifMe(Plugin):
         self._gif_trigger_event_ids: set = set()
         self._web_media_cache: "OrderedDict[str, Tuple[str, bytes]]" = OrderedDict()
         self._web_media_cache_max: int = 128
+        self._media_dir: str = ""
+        self._maintenance_task: Optional[asyncio.Task] = None
+        self._master_key: Optional[bytes] = None
+        self._key_status: str = "not configured"
+        self._pending_secret: dict = {}
+        self._unlock_failures: dict = {}
+        self._ask_task: Optional[asyncio.Task] = None
+        await self._load_master_key()
+        if self._master_key is None:
+            await self._restore_cached_key()
+        if (self._master_key is None and self.config["unlock_ask_on_start"]
+                and self.config["unlock_users"] and self._encryption_available()):
+            self._ask_task = asyncio.create_task(self._ask_for_unlock())
+        if self.config["local_store_enabled"]:
+            self._media_dir = self._resolve_media_dir()
+            os.makedirs(self._media_dir, exist_ok=True)
+            try:
+                waiting = await self.database.fetchval(
+                    "SELECT COUNT(*) FROM entries WHERE msgtype IN ('image', 'video') "
+                    "AND original LIKE 'mxc://%' AND local_file IS NULL AND media_checked_at IS NULL")
+            except Exception:
+                waiting = "?"
+            self.log.info("gifme local media store: %s (entries not copied yet: %s)",
+                          self._media_dir, waiting)
+            self._maintenance_task = asyncio.create_task(self._maintenance_loop())
+
+    async def stop(self) -> None:
+        if getattr(self, "_ask_task", None):
+            self._ask_task.cancel()
+        if self._maintenance_task:
+            self._maintenance_task.cancel()
+            try:
+                await self._maintenance_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._maintenance_task = None
+
+    # ------------------------------------------------------------------ #
+    #  local media store                                                  #
+    #                                                                     #
+    #  gifme keeps its own copy of every saved image/video in a folder.   #
+    #  The copy on the homeserver is treated as disposable: if the        #
+    #  homeserver deleted it (e.g. Synapse media retention), the bot      #
+    #  uploads its own copy again and remembers the new mxc:// URI.       #
+    # ------------------------------------------------------------------ #
+
+    # ------------------------------------------------------------------ #
+    #  encryption for entries saved in encrypted rooms                    #
+    #                                                                     #
+    #  Each such file is a normal Matrix encrypted attachment (random     #
+    #  AES-CTR key per file, like Element). Only ciphertext is uploaded   #
+    #  and kept locally. The per-file key is stored wrapped (AES-GCM)     #
+    #  with a master key derived from a passphrase that is read at start  #
+    #  (e.g. a systemd credential) and only ever held in memory.          #
+    # ------------------------------------------------------------------ #
+
+    _KDF = {"n": 2 ** 15, "r": 8, "p": 1, "maxmem": 64 * 1024 * 1024, "dklen": 32}
+    _KEY_CHECK = b"gifme-key-check-v1"
+
+    @staticmethod
+    def _b64e(b: bytes) -> str:
+        return base64.b64encode(b).decode()
+
+    @staticmethod
+    def _b64d(s: str) -> bytes:
+        return base64.b64decode(s)
+
+    def _wrap(self, plain: bytes, key: Optional[bytes] = None) -> str:
+        cipher = _AES.new(key or self._master_key, _AES.MODE_GCM)
+        ct, tag = cipher.encrypt_and_digest(plain)
+        return self._b64e(cipher.nonce + tag + ct)
+
+    def _unwrap(self, blob: str, key: Optional[bytes] = None) -> bytes:
+        raw = self._b64d(blob)
+        cipher = _AES.new(key or self._master_key, _AES.MODE_GCM, nonce=raw[:16])
+        return cipher.decrypt_and_verify(raw[32:], raw[16:32])
+
+    async def _meta_get(self, name: str) -> Optional[str]:
+        return await self.database.fetchval("SELECT value FROM gifme_meta WHERE name = $1", name)
+
+    async def _meta_set(self, name: str, value: str) -> None:
+        await self.database.execute("INSERT INTO gifme_meta (name, value) VALUES ($1, $2)", name, value)
+
+    def _encryption_available(self) -> bool:
+        return encrypt_attachment is not None and _AES is not None
+
+    async def _load_master_key(self) -> None:
+        """Read the passphrase file, derive the master key, verify it. On any problem
+        the bot stays 'locked': encrypted entries can't be saved or sent, everything
+        else works normally. The passphrase and key are never written anywhere."""
+        raw_path = (self.config["encryption_passphrase_file"] or "").strip()
+        path = os.path.expandvars(os.path.expanduser(raw_path)) if raw_path else ""
+        if not path or "$" in path or not os.path.isfile(path):
+            self._key_status = "locked (no passphrase file)"
+            self.log.info("gifme encryption: no passphrase file at %r, encrypted rooms are locked", raw_path)
+            return
+        if not self._encryption_available():
+            self._key_status = "unavailable (maubot has no encryption support installed)"
+            self.log.warning("gifme encryption: pycryptodome/mautrix crypto missing, encrypted rooms are locked")
+            return
+        try:
+            with open(path, "rb") as f:
+                passphrase = f.read().strip()
+        except OSError as e:
+            self._key_status = "locked (passphrase file unreadable)"
+            self.log.warning("gifme encryption: cannot read %s: %s", path, e)
+            return
+        if not passphrase:
+            self._key_status = "locked (passphrase file empty)"
+            return
+        if await self._unlock_with(passphrase):
+            self.log.info("gifme encryption: key loaded from passphrase file")
+        else:
+            self.log.error("gifme encryption: WRONG passphrase in file, encrypted rooms are locked")
+
+    async def _derive(self, passphrase: bytes, salt_b64: str) -> bytes:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, functools.partial(
+            hashlib.scrypt, passphrase, salt=self._b64d(salt_b64), **self._KDF))
+
+    def _key_matches(self, key: bytes, check: str) -> bool:
+        try:
+            return self._unwrap(check, key) == self._KEY_CHECK
+        except Exception:
+            return False
+
+    async def _unlock_with(self, passphrase: bytes) -> bool:
+        """Derive the master key; on first use also set it up. Returns success."""
+        salt_b64 = await self._meta_get("kdf_salt")
+        if salt_b64 is None:
+            salt_b64 = self._b64e(os.urandom(16))
+            await self._meta_set("kdf_salt", salt_b64)
+        key = await self._derive(passphrase, salt_b64)
+        check = await self._meta_get("key_check")
+        if check is None:
+            await self._meta_set("key_check", self._wrap(self._KEY_CHECK, key))
+        elif not self._key_matches(key, check):
+            self._key_status = "locked (wrong passphrase)"
+            return False
+        self._master_key = key
+        self._key_status = "loaded"
+        _KEY_CACHE[self.id] = (salt_b64, key)
+        return True
+
+    async def _restore_cached_key(self) -> None:
+        cached = _KEY_CACHE.get(self.id)
+        if not cached or not self._encryption_available():
+            return
+        salt_b64, key = cached
+        check = await self._meta_get("key_check")
+        if salt_b64 == await self._meta_get("kdf_salt") and check and self._key_matches(key, check):
+            self._master_key = key
+            self._key_status = "loaded"
+            self.log.info("gifme encryption: key restored from memory after instance restart")
+        else:
+            _KEY_CACHE.pop(self.id, None)
+
+    def _may_unlock(self, user_id) -> bool:
+        return str(user_id) in [str(u) for u in (self.config["unlock_users"] or [])]
+
+    async def _redact_secret(self, evt) -> bool:
+        try:
+            await self.client.redact(evt.room_id, evt.event_id, reason="contained a passphrase")
+            return True
+        except Exception as e:
+            self.log.warning("could not redact a message containing a passphrase: %s", e)
+            return False
+
+    def _rate_limited(self, user_id) -> bool:
+        count, since = self._unlock_failures.get(str(user_id), (0, 0))
+        if time.time() - since > 900:
+            return False
+        return count >= 5
+
+    def _note_failure(self, user_id) -> None:
+        count, since = self._unlock_failures.get(str(user_id), (0, 0))
+        if time.time() - since > 900:
+            count, since = 0, time.time()
+        self._unlock_failures[str(user_id)] = (count + 1, since)
+
+    def _confirmed(self, kind: str, user_id, secret: str) -> bool:
+        """Two-step confirmation: True only if the same secret was sent just before."""
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        key = (kind, str(user_id))
+        if self._pending_secret.get(key) == digest:
+            del self._pending_secret[key]
+            return True
+        self._pending_secret[key] = digest
+        return False
+
+    async def _get_encrypted_dm(self, user_id: str) -> Optional[str]:
+        """An encrypted direct chat with user_id: an existing one, or a new one."""
+        try:
+            direct = await self.client.get_account_data("m.direct")
+        except Exception:
+            direct = None
+        if isinstance(direct, dict):
+            for r in (direct.get(user_id) or []):
+                try:
+                    members = await self.client.get_joined_members(r)
+                except Exception:
+                    continue
+                if user_id in members and self.client.mxid in members \
+                        and (await self._room_encryption(r)) is True:
+                    return r
+        try:
+            room_id = await self.client.create_room(
+                invitees=[user_id], is_direct=True, name="gifme",
+                initial_state=[{"type": "m.room.encryption", "state_key": "",
+                                "content": {"algorithm": "m.megolm.v1.aes-sha2"}}],
+            )
+        except Exception as e:
+            self.log.warning("could not create encrypted DM with %s: %s", user_id, e)
+            return None
+        room_id = getattr(room_id, "room_id", room_id)
+        try:
+            direct = direct if isinstance(direct, dict) else {}
+            direct.setdefault(user_id, []).append(room_id)
+            await self.client.set_account_data("m.direct", direct)
+        except Exception:
+            pass
+        return room_id
+
+    async def _ask_for_unlock(self) -> None:
+        await asyncio.sleep(20)  # let the client finish starting
+        if self._master_key is not None:
+            return
+        p = f"!{self.get_command_name()}"
+        if await self._meta_get("key_check") is None:
+            text = (f"🔐 gifme: to enable saving from encrypted rooms, choose a passphrase and send "
+                    f"`{p} unlock <passphrase>` here, twice to confirm. Keep it safe: if it is lost, "
+                    f"entries from encrypted rooms can't be recovered.")
+        else:
+            text = (f"🔒 gifme was restarted: entries from encrypted rooms are locked. "
+                    f"Unlock by sending `{p} unlock <passphrase>` here.")
+        for user in self.config["unlock_users"] or []:
+            room = await self._get_encrypted_dm(str(user))
+            if room:
+                try:
+                    await self.client.send_notice(room, text)
+                except Exception as e:
+                    self.log.warning("could not ask %s to unlock: %s", user, e)
+
+    async def _room_encryption(self, room_id) -> Optional[bool]:
+        """True/False if known, None if it could not be determined."""
+        store = getattr(self.client, "state_store", None)
+        if store is not None:
+            try:
+                if await store.is_encrypted(room_id):
+                    return True
+            except Exception:
+                pass
+        try:
+            await self.client.get_state_event(room_id, EventType.ROOM_ENCRYPTION)
+            return True
+        except Exception as e:
+            if self._http_status(e) == 404 or type(e).__name__ == "MNotFound":
+                return False
+            return None
+
+    def _entry_encrypted(self, row) -> bool:
+        return bool(self._row_get(row, "encrypted") or 0)
+
+    async def _allow_encrypted_in(self, room_id) -> bool:
+        """Encrypted entries may only go to rooms known to be encrypted, and only
+        while the key is loaded."""
+        return self._master_key is not None and (await self._room_encryption(room_id)) is True
+
+    async def _filter_for_room(self, entries: list, room_id) -> list:
+        if not any(self._entry_encrypted(e) for e in entries):
+            return entries
+        if await self._allow_encrypted_in(room_id):
+            return entries
+        return [e for e in entries if not self._entry_encrypted(e)]
+
+    def _file_key_info(self, row) -> Optional[dict]:
+        """Full EncryptedFile dict (without url) with the file key unwrapped."""
+        if self._master_key is None:
+            return None
+        try:
+            fi = json.loads(self._row_get(row, "file_info") or "")
+            k = self._unwrap(fi["key"].pop("k_wrapped")).decode()
+            fi["key"]["k"] = k
+            return fi
+        except Exception as e:
+            self.log.warning("entry %s: cannot unwrap file key: %s", self._row_get(row, "id"), e)
+            return None
+
+    @staticmethod
+    def _sha256_b64(data: bytes) -> str:
+        return base64.b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+
+    async def _prepare_encrypted(self, info: dict) -> dict:
+        """For a save from an encrypted room: make sure only ciphertext is stored.
+        Returns DB column values (current_mxc, file_info, local_file, media_checked_at)."""
+        content = info.pop("_content")
+        enc = getattr(content, "file", None)
+        if enc is not None and getattr(enc, "url", None):
+            # already an encrypted attachment: keep the sender's ciphertext and key
+            ciphertext = await self._download_media(enc.url)
+            expected = (getattr(enc, "hashes", None) or {}).get("sha256")
+            if expected and self._sha256_b64(ciphertext).rstrip("=") != expected.rstrip("="):
+                raise ValueError("downloaded file does not match its hash")
+            ef = enc.serialize()
+            live = str(enc.url)
+        else:
+            # plain file posted in an encrypted room: encrypt it now, upload ciphertext only
+            plaintext = await self._download_media(content.url)
+            ciphertext, ef_obj = encrypt_attachment(plaintext)
+            live = str(await self.client.upload_media(
+                ciphertext, mime_type="application/octet-stream", filename=None))
+            ef = ef_obj.serialize()
+        ef.pop("url", None)
+        ef["key"]["k_wrapped"] = self._wrap(ef["key"].pop("k").encode())
+        cols = {
+            "current_mxc": live if live != info["original"] else None,
+            "file_info": json.dumps(ef),
+            "local_file": None,
+            "media_checked_at": int(time.time()),
+        }
+        if self.config["local_store_enabled"] and self._media_dir and self._wants_local(info):
+            cols["local_file"] = self._write_local(ciphertext, None, suffix=".enc")
+        return cols
+
+    def _resolve_media_dir(self) -> str:
+        configured = (self.config["local_store_path"] or "").strip()
+        if configured:
+            return os.path.abspath(os.path.expanduser(configured))
+        # maubot's docker image keeps persistent data in /data
+        if os.path.isdir("/data") and os.access("/data", os.W_OK):
+            return os.path.join("/data", "gifme-media", self.id)
+        return os.path.abspath(os.path.join("gifme-media", self.id))
+
+    def _bot_server(self) -> str:
+        return str(self.client.mxid).split(":", 1)[1]
+
+    @staticmethod
+    def _mxc_server(mxc: str) -> str:
+        return mxc[6:].split("/", 1)[0] if mxc.startswith("mxc://") else ""
+
+    def _wants_local(self, row_or_info) -> bool:
+        if isinstance(row_or_info, dict):
+            src = row_or_info.get("source")
+        else:
+            src = self._row_get(row_or_info, "source")
+        return (src or "") not in _NO_LOCAL_SOURCES
+
+    def _is_media_row(self, row) -> bool:
+        return (self._row_get(row, "msgtype") in ("image", "video")
+                and str(self._row_get(row, "original") or "").startswith("mxc://"))
+
+    def _live_mxc(self, row) -> str:
+        """The homeserver copy currently in use for this entry."""
+        return self._row_get(row, "current_mxc") or self._row_get(row, "original") or ""
+
+    def _local_path(self, name: str) -> str:
+        # names are generated by us (sha256 + suffix); basename() guards anyway
+        return os.path.join(self._media_dir, os.path.basename(name))
+
+    def _has_local(self, row) -> bool:
+        name = self._row_get(row, "local_file")
+        return bool(name) and bool(self._media_dir) and os.path.isfile(self._local_path(name))
+
+    def _write_local(self, data: bytes, mimetype: Optional[str], suffix: Optional[str] = None) -> str:
+        """Store bytes under their sha256 (identical files are kept once). Returns file name."""
+        name = hashlib.sha256(data).hexdigest() + (suffix or self._mimetype_to_suffix(mimetype))
+        path = self._local_path(name)
+        if not os.path.isfile(path):
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)  # atomic: never leaves a half-written file
+        return name
+
+    def _read_local(self, name: str) -> bytes:
+        with open(self._local_path(name), "rb") as f:
+            return f.read()
+
+    def _refresh_after_seconds(self) -> int:
+        """How long a confirmed homeserver copy is trusted without checking again."""
+        lifetime = int(self.config["homeserver_media_lifetime_days"] or 0)
+        margin = int(self.config["media_refresh_margin_days"] or 0)
+        days = max(1, lifetime - margin) if lifetime > 0 else 30
+        return days * 86400
+
+    @staticmethod
+    def _http_status(e: Exception) -> Optional[int]:
+        for attr in ("status", "http_status"):
+            v = getattr(e, attr, None)
+            if isinstance(v, int):
+                return v
+        return None
+
+    async def _ensure_media(self, row, force: bool = False) -> Optional[str]:
+        """Make sure the entry's file exists on the homeserver and locally.
+
+        Returns the mxc:// URI to send, or None if the file is lost everywhere.
+          * confirmed recently and local copy present -> trust it, no network call
+          * otherwise download it from the homeserver: that confirms it exists, resets
+            Synapse's last-access clock, and fills in the local copy if missing
+          * homeserver says it is gone -> upload the local copy again (new mxc)
+        """
+        mxc = self._live_mxc(row)
+        if not self.config["local_store_enabled"] or not self._is_media_row(row):
+            return mxc
+        entry_id = self._row_get(row, "id")
+        now = int(time.time())
+        checked = int(self._row_get(row, "media_checked_at") or 0)
+        has_local = self._has_local(row)
+        wants_local = self._wants_local(row)
+        if (not force and (has_local or not wants_local)
+                and now - checked < self._refresh_after_seconds()):
+            return mxc
+
+        mime = self._row_get(row, "mime_type")
+        try:
+            data = await self.client.download_media(mxc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            status = self._http_status(e)
+            remote = self._mxc_server(mxc) != self._bot_server()
+            # gone for good on our server, or a foreign/proxy server we can't rely on
+            if not has_local:
+                if status == 404:
+                    # the homeserver confirms the file is gone and we never copied it
+                    self.log.warning("entry %s: %s is gone and there is no local copy", entry_id, mxc)
+                    await self.database.execute(
+                        "UPDATE entries SET media_checked_at = $1 WHERE id = $2", now, entry_id)
+                    return None
+                # not a definite "gone" (e.g. the other server is down, 502/504, timeout):
+                # leave it "not copied yet" and retry later instead of giving up
+                self._retry_later()[entry_id] = now + self._RETRY_DELAY
+                self.log.warning("entry %s: could not copy %s yet (%s), will retry", entry_id, mxc, e)
+                return mxc
+            if status != 404 and not remote:
+                self.log.warning("could not check %s (%s), sending it as is", mxc, e)
+                return mxc
+            data = self._read_local(self._row_get(row, "local_file"))
+            enc_entry = self._entry_encrypted(row)
+            new_mxc = await self.client.upload_media(
+                data,
+                mime_type="application/octet-stream" if enc_entry else (mime or "application/octet-stream"),
+                filename=None if enc_entry else (self._row_get(row, "filename") or None),
+            )
+            await self.database.execute(
+                "UPDATE entries SET current_mxc = $1, media_checked_at = $2 WHERE id = $3",
+                str(new_mxc), now, entry_id)
+            self.log.info("entry %s: %s was gone, re-uploaded as %s", entry_id, mxc, new_mxc)
+            return str(new_mxc)
+
+        self._retry_later().pop(entry_id, None)
+        if has_local or not wants_local:
+            # GIPHY/Klipy/DuckDuckGo entries: only confirm (and keep alive) the homeserver copy
+            await self.database.execute(
+                "UPDATE entries SET media_checked_at = $1 WHERE id = $2", now, entry_id)
+        else:
+            name = self._write_local(data, mime, suffix=".enc" if self._entry_encrypted(row) else None)
+            await self.database.execute(
+                "UPDATE entries SET local_file = $1, media_checked_at = $2 WHERE id = $3",
+                name, now, entry_id)
+        return mxc
+
+    async def _maintenance_loop(self) -> None:
+        await asyncio.sleep(30)  # let maubot finish starting
+        while True:
+            try:
+                await self._maintenance_pass()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log.exception("gifme media maintenance failed")
+            minutes = int(self.config["media_maintenance_interval_minutes"] or 60)
+            await asyncio.sleep(max(1, minutes) * 60)
+
+    _RETRY_DELAY = 6 * 3600  # wait before retrying a file that could not be fetched
+
+    def _retry_later(self) -> dict:
+        """entry id -> unix time before which the maintenance task skips it."""
+        if not hasattr(self, "_retry_after"):
+            self._retry_after = {}
+        return self._retry_after
+
+    async def _maintenance_pass(self) -> dict:
+        """Process the entries that are due: entries never copied come first (all of
+        them, before any re-check), then those confirmed longest ago."""
+        now = int(time.time())
+        cutoff = now - self._refresh_after_seconds()
+        batch = int(self.config["media_maintenance_batch"] or 50)
+        retry = self._retry_later()
+        for k in [k for k, t in retry.items() if t <= now]:
+            del retry[k]
+        rows = await self.database.fetch(
+            """SELECT * FROM entries
+               WHERE msgtype IN ('image', 'video') AND original LIKE 'mxc://%'
+                 AND (media_checked_at IS NULL OR media_checked_at < $1)
+               ORDER BY COALESCE(media_checked_at, 0), id
+               LIMIT $2""",
+            cutoff, batch + len(retry),
+        )
+        rows = [r for r in rows if self._row_get(r, "id") not in retry][:batch]
+        stats = {"checked": 0, "reuploaded": 0, "lost": 0, "retry_later": 0}
+        for row in rows:
+            before = self._live_mxc(row)
+            try:
+                result = await self._ensure_media(row, force=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.log.warning("maintenance of entry %s failed: %s", self._row_get(row, "id"), e)
+                continue
+            stats["checked"] += 1
+            if self._row_get(row, "id") in retry:
+                stats["retry_later"] += 1
+            elif result is None:
+                stats["lost"] += 1
+            elif result != before:
+                stats["reuploaded"] += 1
+        if rows:
+            self.log.info("gifme media maintenance: %s", stats)
+        return stats
+
+    async def _pick_entry(self, entries: list) -> Optional[dict]:
+        """Pick a random entry from the best-ranked tier whose media is available."""
+        best_rank = self._row_get(entries[0], "_rank", 999)
+        best_tier = [e for e in entries if self._row_get(e, "_rank", 999) == best_rank]
+        random.shuffle(best_tier)
+        for row in best_tier:
+            enc_info = None
+            if self._entry_encrypted(row) and self._is_media_row(row):
+                enc_info = self._file_key_info(row)
+                if enc_info is None:
+                    continue  # key not loaded / unusable
+            mxc = await self._ensure_media(row)
+            if mxc is None:
+                continue  # lost everywhere; try another match
+            info = self.row_to_info(row)
+            info["url"] = mxc
+            if enc_info is not None:
+                enc_info["url"] = mxc
+                info["enc_file"] = enc_info
+            return info
+        return None
+
+    def _original_from_content(self, content, sender=None) -> Optional[str]:
+        """Entry identity of a message: the bot's own messages carry it in the
+        org.jobmachine.gifme.mxorig key (the url may be a newer re-upload)."""
+        if sender is None or sender == self.client.mxid:
+            try:
+                orig = content.get("org.jobmachine.gifme.mxorig")
+            except (AttributeError, TypeError):
+                orig = None
+            if orig:
+                return orig
+        url = getattr(content, "url", None)
+        if not url:
+            enc = getattr(content, "file", None)
+            url = getattr(enc, "url", None) if enc is not None else None
+        return url
 
     def get_command_name(self) -> str:
         return self.config["command_aliases"][0]
@@ -505,6 +1102,9 @@ class GifMe(Plugin):
         else:
             source = "upload"
 
+        enc_cols = None
+        if info.get("encrypted"):
+            enc_cols = await self._prepare_encrypted(info)
         await self.database.execute(
             """INSERT INTO entries (
                 original, source, msgtype, mime_type, width, height, size,
@@ -523,6 +1123,24 @@ class GifMe(Plugin):
             info.get("sender"),
             tags,
         )
+        if info.get("encrypted_text"):
+            await self.database.execute(
+                "UPDATE entries SET encrypted = 1 WHERE original = $1", info["original"])
+        if enc_cols is not None:
+            await self.database.execute(
+                """UPDATE entries SET encrypted = 1, file_info = $1, current_mxc = $2,
+                       local_file = $3, media_checked_at = $4 WHERE original = $5""",
+                enc_cols["file_info"], enc_cols["current_mxc"], enc_cols["local_file"],
+                enc_cols["media_checked_at"], info["original"],
+            )
+        elif self.config["local_store_enabled"] and msgtype in ("image", "video"):
+            row = await self.get_row(info["original"])
+            if row is not None:
+                try:
+                    await self._ensure_media(row, force=True)
+                except Exception as e:
+                    # not fatal: the maintenance task retries entries without a copy
+                    self.log.warning("could not store local copy of %s: %s", info["original"], e)
         return tags
 
     async def update_tags(self, tags: str, entry_id: int) -> None:
@@ -586,11 +1204,24 @@ class GifMe(Plugin):
 
     async def get_row(self, original: str):
         return await self.database.fetchrow(
-            "SELECT * FROM entries WHERE original = $1", original
+            "SELECT * FROM entries WHERE original = $1 OR current_mxc = $1", original
         )
 
     async def delete_row(self, entry_id: int) -> None:
+        name = await self.database.fetchval(
+            "SELECT local_file FROM entries WHERE id = $1", entry_id)
         await self.database.execute("DELETE FROM entries WHERE id = $1", entry_id)
+        if name and self._media_dir:
+            # identical files share one local copy: only remove it when unused
+            still_used = await self.database.fetchval(
+                "SELECT COUNT(*) FROM entries WHERE local_file = $1", name)
+            if not still_used:
+                try:
+                    os.remove(self._local_path(name))
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    self.log.warning("could not remove local copy %s: %s", name, e)
 
     def parse_original(self, body: str):
         orig = re.search(r'mxorig://(.+)">', body).group(1)
@@ -598,10 +1229,11 @@ class GifMe(Plugin):
 
 
     async def _decrypt_event_if_needed(self, evt):
-        """If evt is EncryptedEvent and decryption_for_save is on, decrypt and return the event to use."""
+        """If evt is EncryptedEvent and save_from_encrypted_rooms is on, decrypt the *message*
+        (not any file) so its content can be read, and return the event to use."""
         if not isinstance(evt, EncryptedEvent):
             return evt
-        if not self.config.get("decryption_for_save"):
+        if not self.config.get("save_from_encrypted_rooms"):
             return None
         crypto = getattr(self.client, "crypto", None)
         if not crypto:
@@ -640,7 +1272,7 @@ class GifMe(Plugin):
         if not tags:
             tags = ""
 
-        # Decrypt encrypted events when decryption_for_save is enabled
+        # Decrypt the message (not files) when save_from_encrypted_rooms is enabled
         if isinstance(source_evt, EncryptedEvent):
             dec = await self._decrypt_event_if_needed(source_evt)
             if dec is None:
@@ -650,8 +1282,33 @@ class GifMe(Plugin):
                 return None
             source_evt = dec
 
-        ## fetch our replied-to event contents
+        ## media from an encrypted room: keep it encrypted end to end
         if source_evt.content.msgtype in (MessageType.IMAGE, MessageType.VIDEO):
+            content = source_evt.content
+            room_enc = await self._room_encryption(source_evt.room_id)
+            # fail closed: an encrypted attachment or an unknown room state counts as encrypted
+            if room_enc is not False or getattr(content, "file", None) is not None:
+                if not self.config["save_from_encrypted_rooms"]:
+                    await source_evt.reply("saving from encrypted rooms is turned off.")
+                    return None
+                if self._master_key is None:
+                    await source_evt.reply(
+                        "i can't save from encrypted rooms right now: my encryption key isn't loaded.")
+                    return None
+                info = getattr(content, "info", None)
+                message_info["original"] = self._original_from_content(content, source_evt.sender)
+                message_info["filename"] = self._resolve_filename_for_media(content)
+                message_info["mimetype"] = getattr(info, "mimetype", None) or "image/gif"
+                message_info["height"] = getattr(info, "height", None)
+                message_info["width"] = getattr(info, "width", None)
+                message_info["size"] = getattr(info, "size", None)
+                message_info["encrypted"] = True
+                message_info["_content"] = content
+
+        ## fetch our replied-to event contents
+        if message_info.get("encrypted"):
+            pass
+        elif source_evt.content.msgtype in (MessageType.IMAGE, MessageType.VIDEO):
             content = source_evt.content
             enc_file = getattr(content, "file", None)
             if (
@@ -716,7 +1373,9 @@ class GifMe(Plugin):
                         )
                         return None
                 else:
-                    message_info["original"] = content.url
+                    message_info["original"] = (
+                        self._original_from_content(content, source_evt.sender) or content.url
+                    )
                 message_info["filename"] = filename
                 message_info["mimetype"] = content.info.mimetype
                 message_info["height"] = content.info.height
@@ -728,6 +1387,12 @@ class GifMe(Plugin):
                 await source_evt.reply("i'm not allowed to save anything that isn't a file upload")
                 return None
             else:
+                # a quote from an encrypted room must never be posted in an unencrypted room
+                if (await self._room_encryption(source_evt.room_id)) is not False:
+                    if not self.config["save_from_encrypted_rooms"]:
+                        await source_evt.reply("saving from encrypted rooms is turned off.")
+                        return None
+                    message_info["encrypted_text"] = True
                 try:
                     message_info["formatted_body"] = source_evt.content.formatted_body
                 except:
@@ -763,6 +1428,14 @@ class GifMe(Plugin):
                 "sorry, that image appears to be encrypted, and i can't save it."
             )
             return None
+
+        if source_evt.sender == self.client.mxid and not message_info.get("source"):
+            try:
+                bot_src = source_evt.content.get("org.jobmachine.gifme.source")
+            except (AttributeError, TypeError):
+                bot_src = None
+            if bot_src in ("giphy", "klipy", "duckduckgo"):
+                message_info["source"] = bot_src
 
         row = await self.get_row(message_info["original"])
 
@@ -802,7 +1475,12 @@ class GifMe(Plugin):
                     )
                 return "already_saved"
         else:
-            saved_tags = await self.store_msg(message_info, tags)
+            try:
+                saved_tags = await self.store_msg(message_info, tags)
+            except Exception as e:
+                self.log.warning("saving failed: %s", e)
+                await source_evt.reply(f"sorry, saving failed: {e}")
+                return None
             if not silent:
                 await source_evt.reply(
                     f"saved to database with tags: {str(saved_tags)}"
@@ -819,7 +1497,7 @@ class GifMe(Plugin):
                 msgtype = re.match(r"^(image|video)\/.+", info["mimetype"]).group(1)
                 content = MediaMessageEventContent(
                     msgtype=f"m.{msgtype}",
-                    url=info["original"],
+                    url=None if info.get("enc_file") else (info.get("url") or info["original"]),
                     body=info["filename"],
                     info=ImageInfo(
                         mimetype=info["mimetype"],
@@ -828,6 +1506,8 @@ class GifMe(Plugin):
                         size=info["size"],
                     ),
                 )
+                if info.get("enc_file"):
+                    content.file = EncryptedFile.deserialize(info["enc_file"])
                 content["filename"] = info["filename"]
                 content["org.jobmachine.gifme.mxorig"] = info["original"]
                 if info.get("source") in ("giphy", "klipy", "duckduckgo"):
@@ -894,7 +1574,7 @@ class GifMe(Plugin):
             elif fb == "duckduckgo":
                 msg_info = await self.get_duckduckgo(evt, tags)
         else:
-            entries = await self.get_all_entries(tags)
+            entries = await self._filter_for_room(await self.get_all_entries(tags), evt.room_id)
             if entries:
                 if len(entries) < self.config["fallback_threshold"]:
                     if fb == "giphy":
@@ -904,10 +1584,10 @@ class GifMe(Plugin):
                     elif fb == "duckduckgo":
                         msg_info = await self.get_duckduckgo(evt, tags)
                 else:
-                    best_rank = self._row_get(entries[0], "_rank", 999)
-                    best_tier = [e for e in entries if self._row_get(e, "_rank", 999) == best_rank]
-                    chosen = random.choice(best_tier)
-                    msg_info = self.row_to_info(chosen)
+                    msg_info = await self._pick_entry(entries)
+                    if msg_info is None:
+                        await evt.reply("the saved files matching that are missing, sorry.")
+                        return None
             else:
                 if fb == "giphy":
                     msg_info = await self.get_giphy(evt, tags)
@@ -923,28 +1603,12 @@ class GifMe(Plugin):
     @command.new(name=get_command_name, aliases=is_alias, help="save and tag, or return, message contents", require_subcommand=False,
                  arg_fallthrough=False)
 
-    @command.argument("tags", pass_raw=True, required=True)
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def gifme(self, evt: MessageEvent, tags: str) -> None:
         tags = self.sanistring(tags)
 
         if not tags:
-            await evt.respond(
-                f"<b>Usage:</b>"
-                f"<p><code>!{self.config['command_aliases'][0]} &lt;phrase&gt;</code>: return a gif matching &lt;phrase&gt;<br />"
-                f"<code>!{self.config['command_aliases'][0]} giphy &lt;phrase&gt;</code>: return a gif from giphy search matching &lt;phrase&gt;<br />"
-                f"<code>!{self.config['command_aliases'][0]} ddg &lt;phrase&gt;</code>: return a gif from duckduckgo search matching &lt;phrase&gt;<br />"
-                f"<code>!{self.config['command_aliases'][0]} save &lt;phrase&gt;</code>: use in reply to a message to save "
-                f"the message contents with &lt;phrase&gt; as tags, or update the existing tags<br />"
-                f"<code>!{self.config['command_aliases'][0]} tags</code>: use in reply to a message i sent "
-                f"to see the tags associated with that message in the database<br />"
-                f"<code>!{self.config['command_aliases'][0]} magiclink</code>: DM you a private link to "
-                f"browse the saved-gif web archive<br />"
-                f"<code>!{self.config['command_aliases'][0]} addwidget</code>: add the saved-gif archive "
-                f"as a widget in this room (so you can click-to-send gifs)<br />"
-                f"<code>!{self.config['command_aliases'][0]} getwidgetinfo</code>: show the URL for adding "
-                f"the archive as a Matrix widget manually</p>",
-                allow_html=True,
-            )
+            await evt.reply(self._help_text())
             return None
 
         await evt.mark_read()
@@ -972,9 +1636,9 @@ class GifMe(Plugin):
         await self.client.react(evt.room_id, my_msg, "🗑️ TRASH")
 
 
-    @gifme.subcommand("giphy", help="use giphy to search for a gif without using the local collection")
+    @gifme.subcommand("giphy", help="search GIPHY directly, skipping the saved collection")
 
-    @command.argument("tags", pass_raw=True, required=True)
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def giphy(self, evt: MessageEvent, tags: str) -> None:
         if not tags:
             tags = "random"
@@ -989,9 +1653,9 @@ class GifMe(Plugin):
             await self.client.react(evt.room_id, my_msg, "💾 SAVE")
 
 
-    @gifme.subcommand("klipy", help="use klipy to search for a gif without using the local collection")
+    @gifme.subcommand("klipy", help="search Klipy directly, skipping the saved collection")
 
-    @command.argument("tags", pass_raw=True, required=True)
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def klipy(self, evt: MessageEvent, tags: str) -> None:
         if not tags:
             tags = "random"
@@ -1031,15 +1695,15 @@ class GifMe(Plugin):
         await self.client.react(evt.room_id, my_msg, "♻️ RETRY")
         await self.client.react(evt.room_id, my_msg, "🗑️ TRASH")
 
-    @gifme.subcommand("duckduckgo", help="use duckduckgo to search for a gif without using the local collection")
+    @gifme.subcommand("duckduckgo", help="search DuckDuckGo images directly, skipping the saved collection")
 
-    @command.argument("tags", pass_raw=True, required=True)
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def duckduckgo(self, evt: MessageEvent, tags: str) -> None:
         await self._duckduckgo_cmd(evt, tags)
 
-    @gifme.subcommand("ddg", help="alias for the duckduckgo subcommand")
+    @gifme.subcommand("ddg", help="short for duckduckgo")
 
-    @command.argument("tags", pass_raw=True, required=True)
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def ddg(self, evt: MessageEvent, tags: str) -> None:
         await self._duckduckgo_cmd(evt, tags)
 
@@ -1230,7 +1894,7 @@ class GifMe(Plugin):
                 elif self.config["allow_fallback"].lower() == "duckduckgo":
                     msg_info = await self.get_duckduckgo(fake_evt, query)
             else:
-                entries = await self.get_all_entries(query)
+                entries = await self._filter_for_room(await self.get_all_entries(query), evt.room_id)
 
                 if entries:
                     if len(entries) < self.config["fallback_threshold"]:
@@ -1241,13 +1905,9 @@ class GifMe(Plugin):
                         elif self.config["allow_fallback"].lower() == "duckduckgo":
                             msg_info = await self.get_duckduckgo(fake_evt, query)
                     else:
-                        # Get the best rank (first entry has the best rank since results are sorted)
-                        best_rank = self._row_get(entries[0], "_rank", 999) if entries else 999
-                        # Filter to only entries with the best rank (rotate among equally top-ranked matches)
-                        best_tier = [e for e in entries if self._row_get(e, "_rank", 999) == best_rank]
-                        chosen = random.choice(best_tier)
-                        msg_info = self.row_to_info(chosen)
-                        msg_info["query"] = query
+                        msg_info = await self._pick_entry(entries)
+                        if msg_info is not None:
+                            msg_info["query"] = query
                 else:
                     if self.config["allow_fallback"].lower() == "giphy":
                         msg_info = await self.get_giphy(fake_evt, query)
@@ -1311,8 +1971,8 @@ class GifMe(Plugin):
         except Exception as e:
             self.log.warning("Failed to redact message: %s", e)
 
-    @gifme.subcommand("save", help="save and tag a message to the database")
-    @command.argument("tags", pass_raw=True, required=True)
+    @gifme.subcommand("save", help="in reply to a message: save it with these tags (or add tags to a saved one)")
+    @command.argument("tags", "phrase", pass_raw=True, required=True)
     async def save(self, evt: MessageEvent, tags: str) -> None:
         await evt.mark_read()
 
@@ -1337,7 +1997,7 @@ class GifMe(Plugin):
 
         await self.save_msg(source_evt, saver=saver, tags=tags)
 
-    @gifme.subcommand("tags", help="return the tags associated with a specific response from the database")
+    @gifme.subcommand("tags", help="in reply to a message I sent: show its tags")
     async def return_tags(self, evt: MessageEvent) -> None:
         await evt.mark_read()
 
@@ -1349,7 +2009,7 @@ class GifMe(Plugin):
         reply_event = await self.client.get_event(evt.room_id, evt.content.get_reply_to())
 
         if reply_event.content.msgtype in (MessageType.IMAGE, MessageType.VIDEO):
-            original = reply_event.content.url
+            original = self._original_from_content(reply_event.content, reply_event.sender)
         else:
             original = reply_event.content.get("org.jobmachine.gifme.mxorig")
             if original is None:
@@ -1371,7 +2031,7 @@ class GifMe(Plugin):
         else:
             await evt.reply(f"i don't see this message in my database.")
 
-    @gifme.subcommand("delete", help="deletes a saved entry from the database")
+    @gifme.subcommand("delete", help="in reply to a message I sent: remove it from the collection")
     async def delete_entry(self, evt: MessageEvent) -> None:
         await evt.mark_read()
 
@@ -1390,7 +2050,7 @@ class GifMe(Plugin):
         reply_event = await self.client.get_event(evt.room_id, evt.content.get_reply_to())
 
         if reply_event.content.msgtype in (MessageType.IMAGE, MessageType.VIDEO):
-            original = reply_event.content.url
+            original = self._original_from_content(reply_event.content, reply_event.sender)
         else:
             original = reply_event.content.get("org.jobmachine.gifme.mxorig")
             if original is None:
@@ -1419,6 +2079,217 @@ class GifMe(Plugin):
 
 
 
+    # web archive / widget commands: still work, just not listed in the help
+    _HELP_HIDDEN = frozenset({"magiclink", "getwidgetinfo", "addwidget"})
+
+    def _help_text(self) -> str:
+        """Usage text in the style of maubot's generated help (e.g. !rss help).
+        Command lines are built from the registered subcommands, so they stay in sync."""
+        p = f"!{self.get_command_name()}"
+        fb = (self.config["allow_fallback"] or "").strip().lower()
+        fb_name = {"giphy": "GIPHY", "klipy": "Klipy", "duckduckgo": "DuckDuckGo"}.get(fb)
+        main = "send a saved gif matching the phrase"
+        if fb_name:
+            main += f" (or one from {fb_name} if nothing is saved)"
+        lines = [
+            f"**Usage:** {p} <phrase> _OR_ {p} <subcommand> [...]",
+            "",
+            f"* {p} <phrase> - {main}",
+        ]
+        for sub in type(self).gifme.__mb_subcommands__:
+            if sub.__mb_name__ in self._HELP_HIDDEN:
+                continue
+            args = sub.__mb_usage_args__.strip()
+            lines.append(f"* {p} {sub.__mb_name__}{' ' + args if args else ''} - {sub.__mb_help__}")
+        lines += [
+            "",
+            "**Reactions:**",
+            "",
+            "* 💾 on any message - save it, tagged from its file name or text",
+            "* 💾 SAVE on a GIPHY/Klipy/DuckDuckGo result - save that gif",
+            "* ♻️ RETRY on a result - get a different one (only whoever asked)",
+            "* 🗑️ TRASH on a result - remove it (only whoever asked)",
+        ]
+        triggers = [str(t) for t in (self.config["react_search_triggers"] or [])]
+        if triggers:
+            lines.append(f"* {' / '.join(triggers)} on a text message - send a gif for that text")
+        aliases = list(self.config["command_aliases"] or [])[1:]
+        if aliases:
+            lines += ["", "**Aliases:** " + ", ".join(f"!{a}" for a in aliases)]
+        return "\n".join(lines)
+
+    @gifme.subcommand("help", help="show this help")
+    async def help(self, evt: MessageEvent) -> None:
+        await evt.reply(self._help_text())
+
+    _TAGLIST_MAX = 300  # keep the reply well under Matrix's event size limit
+
+    @gifme.subcommand(
+        "taglist",
+        help="list all tags in the collection, most used first (optionally only tags containing a word)",
+    )
+    @command.argument("word", "word", pass_raw=True, required=False)
+    async def taglist(self, evt: MessageEvent, word: str = "") -> None:
+        await evt.mark_read()
+        word = self.sanistring(word or "").strip()
+        rows = await self.database.fetch("SELECT tags, encrypted FROM entries")
+        if (await self._room_encryption(evt.room_id)) is not True:
+            rows = [r for r in rows if not self._entry_encrypted(r)]
+        counts: dict = {}
+        for row in rows:
+            # a tag counts once per entry, even if it is repeated in that entry
+            for tag in set((self._row_get(row, "tags") or "").split()):
+                if not word or word in tag:
+                    counts[tag] = counts.get(tag, 0) + 1
+        if not counts:
+            await evt.reply(
+                f"no tags contain \"{word}\"." if word else "there are no tags in the collection yet."
+            )
+            return
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        shown = ordered[: self._TAGLIST_MAX]
+        head = (f"**{len(ordered)} tags containing \"{word}\"**" if word
+                else f"**{len(ordered)} tags** in {len(rows)} saved entries")
+        body = " · ".join(f"{tag} ({n})" for tag, n in shown)
+        more = len(ordered) - len(shown)
+        tail = (f"\n\n…and {more} more. Narrow it down with "
+                f"`!{self.get_command_name()} taglist <word>`.") if more > 0 else ""
+        await evt.reply(f"{head}, most used first:\n\n{body}{tail}")
+
+    @gifme.subcommand(
+        "unlock",
+        help="(admins, encrypted rooms only) unlock entries from encrypted rooms with the passphrase",
+    )
+    @command.argument("passphrase", "passphrase", pass_raw=True, required=True)
+    async def unlock(self, evt: MessageEvent, passphrase: str) -> None:
+        redacted = await self._redact_secret(evt)
+        p = f"!{self.get_command_name()}"
+        gone = "i deleted your message." if redacted else "please delete your message now."
+        if (await self._room_encryption(evt.room_id)) is not True:
+            exposed = ("it was sent unencrypted, so treat that passphrase as exposed"
+                       + (f" and change it with `{p} changekey` from an encrypted room."
+                          if await self._meta_get("key_check") else "."))
+            await evt.reply(f"⚠️ run this command only in an encrypted room, e.g. an encrypted "
+                            f"direct chat with me. {gone} {exposed}")
+            return
+        if not self._may_unlock(evt.sender):
+            await evt.reply(f"you're not allowed to unlock me. {gone}")
+            return
+        if not self._encryption_available():
+            await evt.reply("this maubot has no encryption support installed.")
+            return
+        if self._master_key is not None:
+            await evt.reply(f"already unlocked. {gone}")
+            return
+        if self._rate_limited(evt.sender):
+            await evt.reply("too many wrong attempts, try again in 15 minutes.")
+            return
+        secret = (passphrase or "").strip()
+        if not secret:
+            await evt.reply(f"usage: `{p} unlock <passphrase>`")
+            return
+        if await self._meta_get("key_check") is None and not self._confirmed("setup", evt.sender, secret):
+            await evt.reply(f"first-time setup: send the same `{p} unlock …` again to confirm this "
+                            f"passphrase. keep it somewhere safe: if it's lost, entries from encrypted "
+                            f"rooms can't be recovered. {gone}")
+            return
+        if await self._unlock_with(secret.encode()):
+            self._unlock_failures.pop(str(evt.sender), None)
+            self.log.info("gifme encryption: unlocked by %s", evt.sender)
+            await evt.reply(f"🔓 unlocked: entries from encrypted rooms are available. {gone}")
+        else:
+            self._note_failure(evt.sender)
+            self.log.warning("gifme encryption: wrong passphrase from %s", evt.sender)
+            await evt.reply(f"wrong passphrase. {gone}")
+
+    @gifme.subcommand("lock", help="(admins) forget the encryption key until the next unlock")
+    async def lock(self, evt: MessageEvent) -> None:
+        if not self._may_unlock(evt.sender):
+            await evt.reply("you're not allowed to do that.")
+            return
+        self._master_key = None
+        self._key_status = "locked (by command)"
+        _KEY_CACHE.pop(self.id, None)
+        await evt.reply("🔒 locked: entries from encrypted rooms are unavailable until unlocked.")
+
+    @gifme.subcommand(
+        "changekey",
+        help="(admins, encrypted rooms only, when unlocked) change the passphrase",
+    )
+    @command.argument("passphrase", "new passphrase", pass_raw=True, required=True)
+    async def changekey(self, evt: MessageEvent, passphrase: str) -> None:
+        redacted = await self._redact_secret(evt)
+        p = f"!{self.get_command_name()}"
+        gone = "i deleted your message." if redacted else "please delete your message now."
+        if (await self._room_encryption(evt.room_id)) is not True:
+            await evt.reply(f"⚠️ run this command only in an encrypted room. nothing was changed. {gone}")
+            return
+        if not self._may_unlock(evt.sender):
+            await evt.reply(f"you're not allowed to do that. {gone}")
+            return
+        if self._master_key is None:
+            await evt.reply(f"unlock me first with the current passphrase. {gone}")
+            return
+        secret = (passphrase or "").strip()
+        if not secret:
+            await evt.reply(f"usage: `{p} changekey <new passphrase>`")
+            return
+        if not self._confirmed("change", evt.sender, secret):
+            await evt.reply(f"send the same `{p} changekey …` again to confirm the new passphrase. {gone}")
+            return
+        old = self._master_key
+        salt_b64 = self._b64e(os.urandom(16))
+        new = await self._derive(secret.encode(), salt_b64)
+        rows = await self.database.fetch(
+            "SELECT id, file_info FROM entries WHERE encrypted = 1 AND file_info IS NOT NULL")
+        updates = []
+        for r in rows:
+            fi = json.loads(self._row_get(r, "file_info"))
+            k = self._unwrap(fi["key"]["k_wrapped"], old)
+            fi["key"]["k_wrapped"] = self._wrap(k, new)
+            updates.append((json.dumps(fi), self._row_get(r, "id")))
+        async with self.database.acquire() as conn:
+            async with conn.transaction():
+                for fi, entry_id in updates:
+                    await conn.execute("UPDATE entries SET file_info = $1 WHERE id = $2", fi, entry_id)
+                await conn.execute("UPDATE gifme_meta SET value = $1 WHERE name = 'kdf_salt'", salt_b64)
+                await conn.execute("UPDATE gifme_meta SET value = $1 WHERE name = 'key_check'",
+                                   self._wrap(self._KEY_CHECK, new))
+        self._master_key = new
+        _KEY_CACHE[self.id] = (salt_b64, new)
+        self.log.info("gifme encryption: passphrase changed by %s (%d entries)", evt.sender, len(updates))
+        await evt.reply(f"🔑 passphrase changed ({len(updates)} entries re-protected). {gone}")
+
+    @gifme.subcommand("storage", help="show the state of the local copies of saved files")
+    async def storage(self, evt: MessageEvent) -> None:
+        await evt.mark_read()
+        if not self.config["local_store_enabled"]:
+            await evt.reply("the local media store is turned off.")
+            return
+        rows = await self.database.fetch(
+            "SELECT * FROM entries WHERE msgtype IN ('image', 'video') AND original LIKE 'mxc://%'")
+        total = len(rows)
+        remote_only = [r for r in rows if not self._wants_local(r)]
+        rows_l = [r for r in rows if self._wants_local(r)]
+        local = sum(1 for r in rows_l if self._has_local(r))
+        rehosted = sum(1 for r in rows if self._row_get(r, "current_mxc"))
+        waiting = sum(1 for r in rows_l if not self._has_local(r) and not self._row_get(r, "media_checked_at"))
+        lost = len(rows_l) - local - waiting
+        size = 0
+        for name in {self._row_get(r, "local_file") for r in rows if self._has_local(r)}:
+            try:
+                size += os.path.getsize(self._local_path(name))
+            except OSError:
+                pass
+        await evt.reply(
+            f"saved media: {total} · with local copy: {local} ({size / 1048576:.1f} MiB) · "
+            f"GIPHY/Klipy/DuckDuckGo (homeserver only, no local copy): {len(remote_only)} · "
+            f"homeserver copy replaced (re-uploaded or encrypted): {rehosted} · not copied yet: {waiting} · "
+            f"lost (gone before it was copied): {lost} · "
+            f"from encrypted rooms: {sum(1 for r in rows if self._entry_encrypted(r))} "
+            f"(key: {self._key_status})"
+        )
+
     # ------------------------------------------------------------------ #
     #  web archive / widget interface                                     #
     # ------------------------------------------------------------------ #
@@ -1437,6 +2308,7 @@ class GifMe(Plugin):
 
     async def count_entries(self, q: str) -> int:
         where, params = self._tag_like_clause(q)
+        where = (where + " AND " if where else "") + "COALESCE(encrypted, 0) = 0"
         if where:
             n = await self.database.fetchval(
                 f"SELECT COUNT(*) FROM entries WHERE {where}", *params
@@ -1447,6 +2319,7 @@ class GifMe(Plugin):
 
     async def page_entries(self, q: str, limit: int, offset: int) -> list:
         where, params = self._tag_like_clause(q)
+        where = (where + " AND " if where else "") + "COALESCE(encrypted, 0) = 0"
         if where:
             sql = (
                 f"SELECT * FROM entries WHERE {where} "
@@ -1597,7 +2470,7 @@ class GifMe(Plugin):
             "id": self._row_get(row, "id"),
             "msgtype": msgtype,
             "media_url": mxc_to_proxy_url(base, mxc, token) if mxc else "",
-            "mxc": mxc,
+            "mxc": (self._row_get(row, "current_mxc") or mxc) if mxc else "",
             "mime": self._row_get(row, "mime_type") or "",
             "w": self._row_get(row, "width"),
             "h": self._row_get(row, "height"),
@@ -1709,6 +2582,18 @@ class GifMe(Plugin):
         server = req.match_info["server"]
         media_id = req.match_info["media_id"]
         mxc = f"mxc://{server}/{media_id}"
+        row = await self.get_row(mxc)
+        if row is not None and self._entry_encrypted(row):
+            return Response(status=404, text="media not found")
+        if row is not None and self._has_local(row):
+            # served straight from gifme's own copy, no homeserver round-trip
+            return Response(
+                body=self._read_local(self._row_get(row, "local_file")),
+                content_type=self._row_get(row, "mime_type") or "application/octet-stream",
+                headers={"Cache-Control": "private, max-age=86400"},
+            )
+        if row is not None:
+            mxc = self._live_mxc(row)
         cached = self._web_media_cache.get(mxc)
         if cached is None:
             try:
@@ -1717,7 +2602,7 @@ class GifMe(Plugin):
                 self.log.warning("media download failed for %s: %s", mxc, e)
                 return Response(status=404, text="media not found")
             mime = await self.database.fetchval(
-                "SELECT mime_type FROM entries WHERE original = $1", mxc
+                "SELECT mime_type FROM entries WHERE original = $1 OR current_mxc = $1", mxc
             ) or "application/octet-stream"
             cached = (mime, data)
             self._web_media_cache[mxc] = cached
@@ -1906,7 +2791,7 @@ class GifMe(Plugin):
         )
 
     @gifme.subcommand(
-        "addwidget", help="add the gif archive as a widget in this room (named properly)"
+        "addwidget", help="add the gif archive as a widget in this room"
     )
     async def addwidget(self, evt: MessageEvent) -> None:
         await evt.mark_read()

@@ -64,10 +64,17 @@ allowed_users:
   - "@user1:server.tld"
   - "@user2:server.tld"
 
-## try to decrypt image/file events in encrypted rooms when saving? requires mautrix
-## crypto (e2ee). decrypted media is re-uploaded unencrypted to the homeserver and
-## stored/resent as plain mxc. set to true to allow saving from encrypted rooms.
-decryption_for_save: false
+## allow saving from encrypted rooms? (called decryption_for_save before 1.7.2;
+## an existing value is taken over automatically)
+## nothing is ever stored decrypted on the homeserver:
+##  - images/videos stay encrypted: only ciphertext is uploaded and kept in the local
+##    folder, and they are sent as encrypted attachments
+##  - saved text quotes stay in gifme's database (on the maubot host)
+## either way such entries are only posted in encrypted rooms (skipped in unencrypted
+## rooms, hidden from the web archive and from taglist there). media needs maubot
+## encryption support and an unlocked key (see unlock_users below).
+## false: saving from encrypted rooms is refused.
+save_from_encrypted_rooms: false
 
 ## react to a message with one of these keys to run a gif search using that
 ## message's text as the query, as if you had sent `!gifme <message text>`.
@@ -101,3 +108,54 @@ web_restrict_to_allowed_users: false
 ## from maubot's configured public_url. set this if auto-detection is wrong (e.g.
 ## behind a reverse proxy with a different external hostname).
 base_url: ""
+
+## ─── local media store ──────────────────────────────────────────────────────
+## keep gifme's own copy of every saved image/video in a folder on the maubot
+## host. the copy on the homeserver becomes disposable: if the homeserver deletes
+## it (e.g. Synapse media retention / media_retention.local_media_lifetime), the
+## bot uploads its own copy again the next time it is needed. no admin rights or
+## homeserver changes required.
+local_store_enabled: true
+
+## folder for the local copies. leave empty for the default:
+## /data/gifme-media/<instance id> when maubot runs in docker (/data exists),
+## otherwise ./gifme-media/<instance id> relative to maubot's working directory.
+## make sure the folder is on persistent storage and included in your backups.
+local_store_path: ""
+
+## your homeserver's local media retention in days (Synapse:
+## media_retention.local_media_lifetime; matrix-docker-ansible-deploy:
+## matrix_synapse_media_retention_local_media_lifetime). 0 = no retention.
+## the bot re-checks each saved file before this runs out; the check downloads the
+## file, which also resets the homeserver's "last accessed" clock, so saved files
+## that are checked in time are not deleted at all.
+homeserver_media_lifetime_days: 90
+
+## re-check this many days before the lifetime above runs out.
+media_refresh_margin_days: 10
+
+## how often the background maintenance runs, and how many entries it handles
+## per run (new entries without a local copy first, then the oldest checks).
+media_maintenance_interval_minutes: 60
+media_maintenance_batch: 50
+
+## ─── encryption key for entries from encrypted rooms ───────────────────────
+## the per-file keys of entries from encrypted rooms are stored wrapped with a key
+## derived from a passphrase. the passphrase and key are only ever held in memory.
+## until unlocked, the bot is "locked": encrypted entries can't be saved or sent
+## (everything else works, and their encrypted copies are still kept alive).
+##
+## users allowed to unlock with `!gifme unlock <passphrase>`. the command only works in
+## encrypted rooms (e.g. an encrypted direct chat with the bot); the bot deletes the
+## message. the first unlock sets the passphrase (send it twice to confirm).
+## `!gifme lock` forgets the key; `!gifme changekey <new>` changes the passphrase.
+unlock_users: []
+
+## when started locked, send each unlock user a request in an encrypted direct chat.
+## an unlock survives instance restarts (config edits), but not a maubot restart or
+## a plugin upgrade.
+unlock_ask_on_start: true
+
+## optional, instead of typing it: a file with the passphrase, e.g. a systemd
+## credential: "${CREDENTIALS_DIRECTORY}/gifme-passphrase". empty = ask via unlock.
+encryption_passphrase_file: ""

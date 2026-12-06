@@ -30,6 +30,12 @@ Install like any other maubot plugin: create a `.zip` of this repository and upl
 | `!gifme save <phrase>` | In **reply** to a message: save it and tag it with the phrase. If it’s already stored, new tags are merged and duplicates ignored. |
 | `!gifme tags` | In **reply** to a message the bot sent: show the tags for that stored entry. |
 | `!gifme delete` | In **reply** to a message the bot sent: remove that entry from the database. |
+| `!gifme help` | Show the commands and reactions (also shown for a bare `!gifme`). The web archive commands below are not listed there. |
+| `!gifme taglist [word]` | List every tag in the collection with how many entries use it, most used first. With a word, only tags containing it. |
+| `!gifme storage` | Show the state of the local media store (copies, re-uploads, lost files) and whether the encryption key is loaded. |
+| `!gifme unlock <passphrase>` | Encrypted rooms only, `unlock_users` only: unlock entries from encrypted rooms (first use sets the passphrase, sent twice). |
+| `!gifme lock` | `unlock_users` only: forget the key until the next unlock. |
+| `!gifme changekey <new passphrase>` | Encrypted rooms only, `unlock_users` only, while unlocked: change the passphrase (sent twice). |
 | `!gifme magiclink` | DM you a private, one-time link to browse the saved-gif web archive in your browser. |
 | `!gifme addwidget` | Add the web archive as a **widget** in the current room (the bot names it "GIF Archive"). Requires the bot to have enough power level to edit widgets. |
 | `!gifme getwidgetinfo` | Show the widget URL so you can add it manually with `/addwidget`. |
@@ -55,6 +61,42 @@ React to **any plain-text message** with one of the configured `react_search_tri
 - **From DuckDuckGo:** reactions `Powered by DuckDuckGo` and `💾 SAVE`.
 - **From the local DB:** reaction `🗃️ from my archives` so it’s clear the image was already saved.
 - **On every result:** `♻️ RETRY` (redo the search for a different result) and `🗑️ TRASH` (silently remove the bot's message). Only the person who made the original request can use these.
+
+---
+
+## Local media store
+
+gifme keeps **its own copy of every saved image/video** in a folder on the maubot host. The copy on the homeserver becomes disposable, so homeserver media cleanup (e.g. Synapse's `media_retention.local_media_lifetime`) can never break the archive. No admin account, admin API or homeserver change is needed.
+
+How it works:
+
+- **Saving** (`!gifme save`, 💾, 💾 SAVE): the entry is stored as before, and the file is copied into the local folder right away. Identical files are stored once (named by their SHA-256).
+- **Sending**: if the homeserver copy was confirmed recently, it is sent directly with no extra request. Otherwise the bot downloads it first. That confirms it still exists and resets Synapse's "last accessed" clock. If the homeserver says it is gone, the bot uploads its local copy again and remembers the new `mxc://` URI. The entry's identity (`original`) never changes, so `tags`, `delete` and 💾 keep working on older bot messages.
+- **Background maintenance** (hourly by default): first copies entries that don't have a local copy yet (e.g. everything saved before this version), then re-checks files before `homeserver_media_lifetime_days` runs out, so widget sends never point to a deleted file.
+- **`!gifme delete`** removes the entry and its local copy. The homeserver copy is left to normal media retention.
+- **Files from other homeservers** are covered too: if they disappear or the server is unreachable, the local copy is re-hosted on the bot's own homeserver.
+- **Copying existing entries:** never-copied entries are always handled before any re-check. If the server holding a file is unreachable, that entry is retried every 6 hours instead of being given up; only a confirmed "not found" counts as lost. The log line `gifme local media store: <folder> (entries not copied yet: N)` at startup shows where copies go.
+- The web archive serves thumbnails straight from the local folder.
+- `!gifme storage` shows how many entries have a local copy, how many were re-uploaded, and whether any are lost.
+
+**GIPHY, Klipy and DuckDuckGo** results saved with 💾 SAVE are never copied to the local folder: only their homeserver copy is kept alive. If the homeserver deletes it anyway, that entry is lost. (Entries saved before 1.7.0 can't be told apart and keep their copy.)
+
+Upgrading: existing entries are copied by the maintenance task, `media_maintenance_batch` per run. Install this version **before** turning on media retention on your homeserver, and let `!gifme storage` show `not copied yet: 0` first. Files the homeserver has already deleted can't be recovered. Put the local folder on persistent storage and include it in backups.
+
+---
+
+## Encrypted rooms
+
+With `save_from_encrypted_rooms: true` (called `decryption_for_save` before 1.7.2), images and videos saved in an **encrypted room** never exist unencrypted outside the room members' clients. Saved text quotes from encrypted rooms stay in gifme's database and are likewise only posted in encrypted rooms:
+
+- Only **ciphertext** is uploaded to the homeserver and kept in the local folder (`*.enc`). If the sender already posted an encrypted attachment, its ciphertext is reused; a plain file posted in an encrypted room is encrypted first.
+- They are sent as standard Matrix **encrypted attachments** (like Element). Members' clients decrypt them with the file key carried inside the end-to-end encrypted message.
+- They are **only sent to encrypted rooms**, skipped in unencrypted ones, hidden from the web archive/widget, and their tags are hidden from `!gifme taglist` in unencrypted rooms.
+- Each file's key is stored **wrapped** (AES-GCM) with a master key derived (scrypt) from a passphrase that only lives in memory. Until it is entered the bot is **locked**: encrypted entries can't be saved or sent, but their encrypted copies are still kept alive.
+- **Unlocking:** users in `unlock_users` send `!gifme unlock <passphrase>` in an **encrypted** room (the bot asks them in an encrypted direct chat when it starts locked). In an unencrypted room the command is refused and the message deleted. The first unlock sets the passphrase (sent twice to confirm). 5 wrong attempts block for 15 minutes. `!gifme lock` forgets the key, `!gifme changekey <new>` changes the passphrase. Alternatively `encryption_passphrase_file` (e.g. a systemd credential) unlocks at start.
+- Entries saved before this version stay plain.
+
+Requires maubot's encryption support (`python-olm`, `pycryptodome`) and a bot client with end-to-end encryption enabled. `!gifme storage` shows the number of encrypted entries and whether the key is loaded.
 
 ---
 
@@ -89,10 +131,13 @@ The plugin can serve a **web gallery** of every saved entry — a paginated, sea
 | `duckduckgo_size` | Preferred DuckDuckGo image size: `Small`, `Medium`, `Large`, `Wallpaper`, or blank for any. |
 | `duckduckgo_safesearch` | Enable DuckDuckGo strict safesearch. Default `true`. |
 | `duckduckgo_result_pool` | Randomly pick from the top N relevance-ranked DuckDuckGo results. `1` = strict best match. |
-| `allow_non_files` | Allow saving and returning plain‑text messages (quoted, with sender). *Privacy:* this stores body and sender in the DB even in encrypted rooms. |
+| `allow_non_files` | Allow saving and returning plain‑text messages (quoted, with sender). *Privacy:* body and sender are stored in gifme's database in plain text; quotes from encrypted rooms are only posted in encrypted rooms. |
 | `restrict_users` | If `true`, only `allowed_users` can save (commands and 💾 / 💾 SAVE reactions). |
 | `allowed_users` | List of Matrix IDs allowed to save when `restrict_users` is `true`. |
-| `decryption_for_save` | If `true`, the bot will decrypt image events in encrypted rooms when saving. Decrypted files are re‑uploaded **unencrypted** to the homeserver and stored/resent as normal. Requires mautrix crypto (E2EE). Default `false`. |
+| `save_from_encrypted_rooms` | Allow saving from encrypted rooms (formerly `decryption_for_save`). Nothing is stored decrypted on the homeserver; such entries are only posted in encrypted rooms (see [Encrypted rooms](#encrypted-rooms)). Default `false` (refuse). |
+| `unlock_users` | Matrix IDs allowed to use `!gifme unlock`, `lock` and `changekey`. Default empty. |
+| `unlock_ask_on_start` | When the bot starts locked, ask `unlock_users` to unlock in an encrypted direct chat. Default `true`. |
+| `encryption_passphrase_file` | Optional file with the passphrase (e.g. a systemd credential `${CREDENTIALS_DIRECTORY}/gifme-passphrase`), instead of `!gifme unlock`. Default empty. |
 | `react_search_triggers` | Reaction keys (emoji or text) that trigger a gif search on a text message. Empty list disables it. Default `🖼️`, `🎬`, `gif`. |
 | `web_enabled` | Enable the web archive gallery and widget endpoints. Default `true`. |
 | `web_page_size` | Number of entries shown per page in the gallery. Default `60`. |
@@ -100,6 +145,12 @@ The plugin can serve a **web gallery** of every saved entry — a paginated, sea
 | `web_session_ttl` | How long a browser/widget session stays valid once authenticated, in seconds. Default `604800` (7 days). |
 | `web_restrict_to_allowed_users` | If `true`, only `allowed_users` may view the web archive (`restrict_users` also implies this). Default `false`. |
 | `base_url` | Override the public base URL for links/widget. Blank = auto-detect from maubot's `public_url`. Set this if behind a reverse proxy with a different external hostname. |
+| `local_store_enabled` | Keep a local copy of saved files and re-upload them if the homeserver deletes them. Default `true`. |
+| `local_store_path` | Folder for the local copies. Blank = `/data/gifme-media/<instance id>` in docker, otherwise `./gifme-media/<instance id>`. |
+| `homeserver_media_lifetime_days` | Your homeserver's local media retention in days (`0` = none). Default `90`. |
+| `media_refresh_margin_days` | Re-check a file this many days before the lifetime runs out. Default `10`. |
+| `media_maintenance_interval_minutes` | How often background maintenance runs. Default `60`. |
+| `media_maintenance_batch` | Entries handled per maintenance run. Default `50`. |
 
 ---
 
