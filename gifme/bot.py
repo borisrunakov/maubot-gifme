@@ -99,8 +99,10 @@ class Config(BaseProxyConfig):
         helper.copy("restrict_users")
         helper.copy("allowed_users")
         # renamed in 1.7.2: the old name suggested files get decrypted, which they don't
-        helper.copy("decryption_for_save", "save_from_encrypted_rooms")
         helper.copy("save_from_encrypted_rooms")
+        # an old-style line is only present if someone added it after the upgrade
+        # removed it, so it is the most recent intent and wins
+        helper.copy("decryption_for_save", "save_from_encrypted_rooms")
         helper.copy("react_search_triggers")
         helper.copy("web_enabled")
         helper.copy("web_page_size")
@@ -350,6 +352,50 @@ class GifMe(Plugin):
             pass
         return room_id
 
+    async def _fresh_room_key(self, room_id) -> None:
+        """Make the next message in room_id start a new room key that is shared with
+        everyone currently in the room. Needed for a direct chat the bot created:
+        maubot's crypto library creates the first key for joined members only and does
+        not share it again when the invited user joins, so that user would see
+        'Unable to decrypt' for every message the bot sends there."""
+        crypto = getattr(self.client, "crypto", None)
+        store = getattr(crypto, "crypto_store", None)
+        if store is None:
+            return
+        try:
+            await store.remove_outbound_group_session(room_id)
+        except Exception as e:
+            self.log.debug("could not reset room key for %s: %s", room_id, e)
+
+    async def _wait_until_joined(self, room_id, user_id: str, timeout: int = 7 * 86400) -> bool:
+        """Poll until user_id has joined room_id (they were just invited)."""
+        waited = 0
+        while waited < timeout:
+            try:
+                if user_id in await self.client.get_joined_members(room_id):
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(15)
+            waited += 15
+        return False
+
+    async def _ask_one(self, user: str, text: str) -> None:
+        room = await self._get_encrypted_dm(user)
+        if not room:
+            return
+        # don't send before they joined: they could never decrypt that message
+        if not await self._wait_until_joined(room, user):
+            self.log.warning("%s did not join the unlock chat, not asking", user)
+            return
+        if self._master_key is not None:
+            return  # unlocked meanwhile (e.g. by someone else)
+        await self._fresh_room_key(room)
+        try:
+            await self.client.send_notice(room, text)
+        except Exception as e:
+            self.log.warning("could not ask %s to unlock: %s", user, e)
+
     async def _ask_for_unlock(self) -> None:
         await asyncio.sleep(20)  # let the client finish starting
         if self._master_key is not None:
@@ -362,13 +408,7 @@ class GifMe(Plugin):
         else:
             text = (f"🔒 gifme was restarted: entries from encrypted rooms are locked. "
                     f"Unlock by sending `{p} unlock <passphrase>` here.")
-        for user in self.config["unlock_users"] or []:
-            room = await self._get_encrypted_dm(str(user))
-            if room:
-                try:
-                    await self.client.send_notice(room, text)
-                except Exception as e:
-                    self.log.warning("could not ask %s to unlock: %s", user, e)
+        await asyncio.gather(*(self._ask_one(str(u), text) for u in (self.config["unlock_users"] or [])))
 
     async def _room_encryption(self, room_id) -> Optional[bool]:
         """True/False if known, None if it could not be determined."""
@@ -2163,6 +2203,7 @@ class GifMe(Plugin):
     @command.argument("passphrase", "passphrase", pass_raw=True, required=True)
     async def unlock(self, evt: MessageEvent, passphrase: str) -> None:
         redacted = await self._redact_secret(evt)
+        await self._fresh_room_key(evt.room_id)
         p = f"!{self.get_command_name()}"
         gone = "i deleted your message." if redacted else "please delete your message now."
         if (await self._room_encryption(evt.room_id)) is not True:
@@ -2204,6 +2245,7 @@ class GifMe(Plugin):
 
     @gifme.subcommand("lock", help="(admins) forget the encryption key until the next unlock")
     async def lock(self, evt: MessageEvent) -> None:
+        await self._fresh_room_key(evt.room_id)
         if not self._may_unlock(evt.sender):
             await evt.reply("you're not allowed to do that.")
             return
@@ -2219,6 +2261,7 @@ class GifMe(Plugin):
     @command.argument("passphrase", "new passphrase", pass_raw=True, required=True)
     async def changekey(self, evt: MessageEvent, passphrase: str) -> None:
         redacted = await self._redact_secret(evt)
+        await self._fresh_room_key(evt.room_id)
         p = f"!{self.get_command_name()}"
         gone = "i deleted your message." if redacted else "please delete your message now."
         if (await self._room_encryption(evt.room_id)) is not True:
